@@ -188,23 +188,32 @@ class UVITRepo(Repo):
         status, response_headers, body = self._run_curl(
             url, method, headers, upload_file, output_file)
 
+        redirected = False
         redirectable = method == "GET" or (method == "PUT" and upload_file)
         if redirectable and 300 <= status <= 399:
             location = response_headers.get("location")
             if not location:
                 raise RepoError("HTTP %s redirect without Location" % status)
-            # No headers on the redirect request: S3's presigned URL carries
-            # its own auth in the query string, and forwarding the UVIT
-            # bearer token to a third-party host would leak it. upload_file
-            # (if set) makes _run_curl PUT regardless of the method argument.
+            # No UVIT headers on the redirect request: S3's presigned URL
+            # carries its own auth in the query string, and forwarding the
+            # bearer token to a third-party host would leak it. Only
+            # Content-Type is sent, and only when the URL signs it (console
+            # >= 1.8.1; older ones sign just the host). upload_file (if set)
+            # makes _run_curl PUT regardless of the method argument.
+            redirected = True
+            redirect_headers = {}
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+            signed = query.get("X-Amz-SignedHeaders", [""])[0].lower()
+            if content_type and "content-type" in signed.split(";"):
+                redirect_headers["Content-Type"] = content_type
             status, response_headers, body = self._run_curl(
-                location, "GET", {}, upload_file, output_file)
+                location, "GET", redirect_headers, upload_file, output_file)
 
-        if status == 401:
+        if status == 401 and not redirected:
             raise RepoError(
                 "HTTP 401 Unauthorized — check that UVIT_TOKEN "
                 "(uvit_pat_…) is set and valid")
-        if status == 403:
+        if status == 403 and not redirected:
             raise RepoError(
                 "HTTP 403 Forbidden — token owner is not authorized "
                 "for the target tenant/repo")
@@ -217,7 +226,8 @@ class UVITRepo(Repo):
                     detail = fileobj.read(200).decode(
                         "utf-8", errors="replace")
             suffix = ": %s" % detail if detail else ""
-            raise RepoError("HTTP error %s%s" % (status, suffix))
+            source = " from S3 (presigned request)" if redirected else ""
+            raise RepoError("HTTP error %s%s%s" % (status, source, suffix))
         return body
 
     # -- Repo API ----------------------------------------------------------
