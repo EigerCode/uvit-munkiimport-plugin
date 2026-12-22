@@ -51,21 +51,36 @@ url = args[-1]
 dump_header = opt("--dump-header")
 output = opt("--output")
 
+with open(opt("--header")[1:]) as f:
+    headers = dict(line.strip().lower().split(": ", 1) for line in f if line.strip())
+
 if "s3.example.com" in url:
-    # Redirect target: presigned S3 PUT. Must NOT receive the custom headers
-    # (real curl wouldn't get -H here either since UVITRepo._request omits
-    # them on the redirect call) -- assert no request-headers file was passed
-    # with auth by checking header contents baked into the fake response.
+    # Presigned S3: like the real one, answer 403 unless exactly the signed
+    # headers arrive, and never accept a UVIT header.
+    signs_type = "content-type" in url
+    wanted = {"content-type": "application/octet-stream"} if signs_type else {}
+    ok = headers == wanted and "s3-denies" not in url
     with open(dump_header, "w") as f:
-        f.write("HTTP/1.1 200 OK\\r\\n\\r\\n")
+        f.write("HTTP/1.1 %s\\r\\n\\r\\n" % ("200 OK" if ok else "403 Forbidden"))
     with open(output, "wb") as f:
-        f.write(b"")
+        f.write(b"" if ok else b"<Code>SignatureDoesNotMatch</Code>")
     sys.exit(0)
 
+if "Console-denies" in url:
+    with open(dump_header, "w") as f:
+        f.write("HTTP/1.1 403 Forbidden\\r\\n\\r\\n")
+    open(output, "wb").close()
+    sys.exit(0)
+
+query = "X-Amz-Signature=abc"
+if "--upload-file" in args:
+    query += "&X-Amz-SignedHeaders=" + ("host" if "Old" in url else "content-type%3Bhost")
+if "S3-denies" in url:
+    query += "&s3-denies=1"
 # First hop: console returns 307 to the S3 stub.
 with open(dump_header, "w") as f:
     f.write("HTTP/1.1 307 Temporary Redirect\\r\\n")
-    f.write("Location: https://s3.example.com/bucket/Foo-1.0.pkg?X-Amz-Signature=abc\\r\\n")
+    f.write("Location: https://s3.example.com/bucket/Foo-1.0.pkg?" + query + "\\r\\n")
     f.write("\\r\\n")
 with open(output, "wb") as f:
     f.write(b"")
@@ -99,6 +114,15 @@ class PutRedirectTest(unittest.TestCase):
         # Must not raise: the 307 is followed with a second PUT to the
         # presigned S3 URL, which the fake curl answers with 200.
         self.repo.put_from_local_file("pkgs/Foo/Foo-1.0.pkg", self.installer_path)
+
+    def test_put_against_console_that_signs_only_host(self):
+        self.repo.put_from_local_file("pkgs/Foo/Old-1.0.pkg", self.installer_path)
+
+    def test_403_names_its_source(self):
+        with self.assertRaisesRegex(RepoError, "from S3.*SignatureDoesNotMatch"):
+            self.repo.put_from_local_file("pkgs/S3-denies.pkg", self.installer_path)
+        with self.assertRaisesRegex(RepoError, "token owner is not authorized"):
+            self.repo.put_from_local_file("pkgs/Console-denies.pkg", self.installer_path)
 
     def test_get_redirect_still_works(self):
         # Backward-compat guard: GET redirect handling (pre-existing) is
